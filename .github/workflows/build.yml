@@ -6,16 +6,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
-      - name: Install ESP32 & Libraries
-        env:
-          URL: https://github.io
-        run: |
-          arduino-cli core update-index --additional-urls "$URL"
-          arduino-cli core install esp32:esp32 --additional-urls "$URL"
+      - run: |
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
           arduino-cli lib install "Adafruit GFX Library"
           arduino-cli lib install "Adafruit ST7735 and ST7789 Library"
-      - name: Compile
-        run: arduino-cli compile --fqbn esp32:esp32:esp32s3 --export-binaries visor-eyes
+          arduino-cli compile --fqbn esp32:esp32:esp32s3 --export-binaries visor-eyes
       - uses: actions/upload-artifact@v4
         with:
           name: firmware
