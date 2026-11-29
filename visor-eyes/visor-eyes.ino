@@ -7,18 +7,25 @@
 #define TFT_RST   40
 #define TFT_MOSI  41
 #define TFT_SCLK  42
-#define TFT_BL    18
 #define RGB_LED   21
 
 Adafruit_ST7789 tft = Adafruit_ST7789(&SPI, TFT_CS, TFT_DC, TFT_RST);
 
 void setup() {
-  pinMode(TFT_BL, OUTPUT);
-  digitalWrite(TFT_BL, HIGH);
-  neopixelWrite(RGB_LED, 0, 20, 0); // Lights onboard LED green to confirm boot
+  neopixelWrite(RGB_LED, 20, 0, 0); // Green LED confirms new build booted
+
+  // Explicit hardware reset pulse for 2.0" ST7789
+  pinMode(TFT_RST, OUTPUT);
+  digitalWrite(TFT_RST, HIGH);
+  delay(50);
+  digitalWrite(TFT_RST, LOW);
+  delay(50);
+  digitalWrite(TFT_RST, HIGH);
+  delay(150);
 
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-  tft.init(240, 320);
+  tft.init(240, 320, SPI_MODE0);
+  tft.setSPISpeed(10000000);        // 10 MHz for reliable Dupont-wire SPI
   tft.setRotation(1);
   tft.fillScreen(ST77XX_BLACK);
 
