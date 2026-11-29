@@ -9,11 +9,10 @@
 #define TFT_SCLK  42
 #define RGB_LED   21
 
-// Software SPI constructor for ILI9341
 Adafruit_ILI9341 tft = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
 
 void setup() {
-  neopixelWrite(RGB_LED, 0, 25, 25); // Purple LED = ILI9341 test running
+  neopixelWrite(RGB_LED, 0, 25, 25);
 
   tft.begin();
   tft.setRotation(1);
