@@ -2,51 +2,91 @@
 #include <Adafruit_ST7789.h>
 #include <SPI.h>
 
-#define TFT_SCLK         1
-#define TFT_MOSI         2
-#define TFT_RST          3
-#define TFT_DC           4
-#define TFT_CS           5
-#define RGB_LED          21
-#define AIPI_AUDIO_PIN   6
-#define AIPI_LISTEN_PIN  7
-#define AIPI_ANGRY_PIN   8
+// ==========================================
+// 1. VERIFIED DISPLAY PINS (GPIO 1 - 5)
+// ==========================================
+#define TFT_SCLK         1   // Grey
+#define TFT_MOSI         2   // Purple
+#define TFT_RST          3   // Blue
+#define TFT_DC           4   // Green
+#define TFT_CS           5   // Yellow
+#define RGB_LED          21  // Onboard WS2812 (GRB)
 
-Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
+// ==========================================
+// 2. AIPI LITE INPUT PINS
+// ==========================================
+#define AIPI_AUDIO_PIN   6   // Analog audio envelope from AIPI speaker
+#define AIPI_LISTEN_PIN  7   // Digital HIGH from AIPI wake/status LED
+#define AIPI_ANGRY_PIN   8   // Digital HIGH trigger for Angry mode
 
-#define BG_COLOR       0x0000
-#define COL_IDLE       0x07FF
-#define COL_LISTEN     0x05FF
-#define COL_SPEAK      0x07F5
-#define COL_HAPPY      0x07E8
-#define COL_ANGRY      0xF800
-#define COL_FURIOUS    0xFA20
-#define COL_CURIOUS    0x3FFF
-#define COL_SURPRISED  0xFFE0
-#define COL_SAD        0x34DF
-#define COL_SLEEPY     0x035F
+// Hardware SPI routed to GPIO 1-5 for fast, zero-wipe canvas pushes
+Adafruit_ST7789 tft = Adafruit_ST7789(&SPI, TFT_CS, TFT_DC, TFT_RST);
 
-const int LEFT_EYE_X  = 50;
-const int RIGHT_EYE_X = 190;
-const int BASE_Y      = 65;
-const int EYE_W       = 80;
-const int BASE_H      = 110;
-const int RADIUS      = 22;
+// Off-screen RAM canvases (132x172 each = ~90KB total SRAM)
+// Eliminates black-screen clearing so frames overwrite seamlessly
+const int ZONE_W = 132;
+const int ZONE_H = 172;
+const int LEFT_ZONE_X  = 24;
+const int RIGHT_ZONE_X = 164;
+const int ZONE_Y       = 34;
+
+GFXcanvas16 canvasL(ZONE_W, ZONE_H);
+GFXcanvas16 canvasR(ZONE_W, ZONE_H);
+
+// ==========================================
+// 3. COLOR PALETTE & SMOOTH MORPH PARAMETERS
+// ==========================================
+#define BG_COLOR         0x0000
 
 enum VisorMood {
   MOOD_IDLE, MOOD_LISTENING, MOOD_SPEAKING, MOOD_HAPPY, MOOD_ANGRY,
   MOOD_FURIOUS, MOOD_CURIOUS, MOOD_SURPRISED, MOOD_SAD, MOOD_SLEEPY
 };
 
+struct EyeParams {
+  float wL, hL;          // Left eye width & height
+  float wR, hR;          // Right eye width & height
+  float rad;             // Corner radius
+  float innerBrow;       // Inward angry brow slant (0..45)
+  float outerBrow;       // Outward sad brow slant (0..35)
+  float smileCut;        // Bottom arch cutout ratio (0..1)
+  float pupilAlpha;      // Pupil/highlight visibility (0..1)
+  float r, g, b;         // RGB888 color channels for smooth color blending
+};
+
+EyeParams cur = {80, 110, 80, 110, 22, 0, 0, 0, 0, 0, 255, 255};
+EyeParams tgt = {80, 110, 80, 110, 22, 0, 0, 0, 0, 0, 255, 255};
+
 VisorMood currentMood = MOOD_IDLE;
 VisorMood lastMood    = MOOD_IDLE;
 VisorMood serialMood  = MOOD_IDLE;
 
 bool autoDemoMode = false;
-unsigned long nextBlinkTime = 0, nextGlanceTime = 0, nextDemoTime = 0;
-unsigned long lastSpeakTime = 0, serialOverrideUntil = 0;
-int lookX = 0, lookY = 0, audioBaseline = 0;
+unsigned long nextBlinkTime  = 0;
+unsigned long nextGlanceTime = 0;
+unsigned long nextDemoTime   = 0;
+unsigned long lastSpeakTime  = 0;
+unsigned long serialOverrideUntil = 0;
+
+float curLookX = 0, curLookY = 0;
+float tgtLookX = 0, tgtLookY = 0;
+float blinkOpen = 1.0;
+bool isBlinking = false;
+int blinkPhase = 0;
+
+int audioBaseline = 0;
 const int AUDIO_SPEAK_THRESHOLD = 140;
+
+uint16_t rgb565(float r, float g, float b) {
+  uint8_t ri = constrain((int)r, 0, 255);
+  uint8_t gi = constrain((int)g, 0, 255);
+  uint8_t bi = constrain((int)b, 0, 255);
+  return ((ri & 0xF8) << 8) | ((gi & 0xFC) << 3) | (bi >> 3);
+}
+
+float lerpVal(float a, float b, float t) {
+  return a + (b - a) * t;
+}
 
 void setOnboardLED(VisorMood m) {
   switch (m) {
@@ -63,137 +103,101 @@ void setOnboardLED(VisorMood m) {
   }
 }
 
-void clearEyeZones() {
-  tft.fillRect(24, 34, 132, 172, BG_COLOR);
-  tft.fillRect(164, 34, 132, 172, BG_COLOR);
-}
-
-void drawVisorMood(VisorMood m, int ox, int oy, float openRatio, int pulseLevel) {
-  clearEyeZones();
-  int lx = LEFT_EYE_X + ox;
-  int rx = RIGHT_EYE_X + ox;
-  int by = BASE_Y + oy;
-
-  if (openRatio <= 0.12) {
-    int midY = by + BASE_H / 2;
-    uint16_t lineCol = COL_IDLE;
-    if (m == MOOD_ANGRY || m == MOOD_FURIOUS) lineCol = COL_ANGRY;
-    else if (m == MOOD_LISTENING) lineCol = COL_LISTEN;
-    else if (m == MOOD_HAPPY) lineCol = COL_HAPPY;
-    tft.fillRoundRect(lx, midY - 4, EYE_W, 8, 4, lineCol);
-    tft.fillRoundRect(rx, midY - 4, EYE_W, 8, 4, lineCol);
-    return;
-  }
-
+void setTargetForMood(VisorMood m, float pulse) {
   switch (m) {
-    case MOOD_IDLE: {
-      int h = (int)(BASE_H * openRatio);
-      int y = by + (BASE_H - h) / 2;
-      tft.fillRoundRect(lx, y, EYE_W, h, RADIUS, COL_IDLE);
-      tft.fillRoundRect(rx, y, EYE_W, h, RADIUS, COL_IDLE);
+    case MOOD_IDLE:
+      tgt = {80, 110, 80, 110, 22, 0, 0, 0, 0, 0, 255, 255};
       break;
+    case MOOD_LISTENING:
+      tgt = {84, 122, 84, 114, 24, 0, 0, 0, 1.0, 0, 185, 255};
+      break;
+    case MOOD_SPEAKING:
+      tgt = {82, 98 + pulse, 82, 98 + pulse, 34, 0, 0, 1.0, 0, 0, 255, 170};
+      break;
+    case MOOD_HAPPY:
+      tgt = {82, 96, 82, 96, 38, 0, 0, 1.0, 0, 0, 255, 65};
+      break;
+    case MOOD_ANGRY:
+      tgt = {80 + pulse, 74 + pulse, 80 + pulse, 74 + pulse, 14, 34, 0, 0, 0, 255, 15, 0};
+      break;
+    case MOOD_FURIOUS:
+      tgt = {86 + pulse, 84 + pulse, 86 + pulse, 84 + pulse, 12, 42, 0, 0, 0.8, 255, 55, 0};
+      break;
+    case MOOD_CURIOUS:
+      tgt = {84, 126, 78, 70, 22, 0, 0, 0, 0.5, 60, 255, 255};
+      break;
+    case MOOD_SURPRISED:
+      tgt = {88, 134, 88, 134, 26, 0, 0, 0, 1.0, 255, 220, 0};
+      break;
+    case MOOD_SAD:
+      tgt = {80, 82, 80, 82, 18, 0, 30, 0, 0, 50, 150, 255};
+      break;
+    case MOOD_SLEEPY:
+      tgt = {80, 46, 80, 46, 14, 0, 0, 0, 0, 0, 105, 220};
+      break;
+  }
+}
+
+void renderEyeToCanvas(GFXcanvas16 &cv, bool isLeft, float w, float h, float ox, float oy) {
+  cv.fillScreen(BG_COLOR);
+
+  uint16_t mainCol = rgb565(cur.r, cur.g, cur.b);
+  float effectiveH = max(8.0f, h * blinkOpen);
+  int ew = (int)w;
+  int eh = (int)effectiveH;
+  int rad = (blinkOpen < 0.2f) ? 4 : (int)cur.rad;
+
+  int cx = (ZONE_W / 2) + (int)ox;
+  int cy = (ZONE_H / 2) + (int)oy;
+  int x = cx - ew / 2;
+  int y = cy - eh / 2;
+
+  cv.fillRoundRect(x, y, ew, eh, rad, mainCol);
+
+  if (blinkOpen > 0.35f) {
+    // Happy / Speaking bottom crescent arch cutout
+    if (cur.smileCut > 0.05f) {
+      int cutY = y + eh + (int)(22 - cur.smileCut * 6);
+      cv.fillCircle(cx, cutY, (int)(48 * cur.smileCut), BG_COLOR);
     }
-    case MOOD_LISTENING: {
-      int hL = (int)(BASE_H * 1.12 * openRatio);
-      int hR = (int)(BASE_H * 1.04 * openRatio);
-      int yL = by - 6 + (BASE_H - hL) / 2;
-      int yR = by - 2 + (BASE_H - hR) / 2;
-      tft.fillRoundRect(lx - 2, yL, EYE_W + 4, hL, 24, COL_LISTEN);
-      tft.fillRoundRect(rx - 2, yR, EYE_W + 4, hR, 24, COL_LISTEN);
-      if (openRatio > 0.7) {
-        tft.fillCircle(lx + EYE_W / 2 + ox / 2, yL + 24, 6, ST77XX_WHITE);
-        tft.fillCircle(rx + EYE_W / 2 + ox / 2, yR + 24, 6, ST77XX_WHITE);
+
+    // Angry / Furious inward brow slant
+    if (cur.innerBrow > 1.0f) {
+      int slant = (int)cur.innerBrow;
+      if (isLeft) {
+        cv.fillTriangle(x + ew - slant - 12, y - 2, x + ew + 4, y - 2, x + ew + 4, y + slant, BG_COLOR);
+      } else {
+        cv.fillTriangle(x - 4, y - 2, x + slant + 12, y - 2, x - 4, y + slant, BG_COLOR);
       }
-      break;
     }
-    case MOOD_SPEAKING: {
-      int bounce = constrain(pulseLevel / 22, 0, 16);
-      int h = (int)((BASE_H * 0.90 + bounce) * openRatio);
-      int y = by + 6 - bounce / 2;
-      tft.fillRoundRect(lx, y, EYE_W, h, 34, COL_SPEAK);
-      tft.fillRoundRect(rx, y, EYE_W, h, 34, COL_SPEAK);
-      tft.fillCircle(lx + EYE_W / 2, y + h + 20, 48, BG_COLOR);
-      tft.fillCircle(rx + EYE_W / 2, y + h + 20, 48, BG_COLOR);
-      break;
-    }
-    case MOOD_HAPPY: {
-      int h = (int)(BASE_H * 0.88 * openRatio);
-      int y = by + 8;
-      tft.fillRoundRect(lx, y, EYE_W, h, 38, COL_HAPPY);
-      tft.fillRoundRect(rx, y, EYE_W, h, 38, COL_HAPPY);
-      tft.fillCircle(lx + EYE_W / 2, y + h + 16, 48, BG_COLOR);
-      tft.fillCircle(rx + EYE_W / 2, y + h + 16, 48, BG_COLOR);
-      break;
-    }
-    case MOOD_ANGRY: {
-      int w = EYE_W + pulseLevel;
-      int h = (int)((BASE_H * 0.68 + pulseLevel) * openRatio);
-      int y = by + 22 - pulseLevel / 2;
-      tft.fillRoundRect(lx - pulseLevel / 2, y, w, h, 14, COL_ANGRY);
-      tft.fillRoundRect(rx - pulseLevel / 2, y, w, h, 14, COL_ANGRY);
-      tft.fillTriangle(lx + w - 45, y - 4, lx + w + 6, y - 4, lx + w + 6, y + 32, BG_COLOR);
-      tft.fillTriangle(rx - 6, y - 4, rx + 45, y - 4, rx - 6, y + 32, BG_COLOR);
-      break;
-    }
-    case MOOD_FURIOUS: {
-      int w = EYE_W + 6 + pulseLevel;
-      int h = (int)((BASE_H * 0.78 + pulseLevel) * openRatio);
-      int y = by + 16 - pulseLevel / 2;
-      tft.fillRoundRect(lx - 3 - pulseLevel / 2, y, w, h, 12, COL_FURIOUS);
-      tft.fillRoundRect(rx - 3 - pulseLevel / 2, y, w, h, 12, COL_FURIOUS);
-      tft.fillRoundRect(lx + 14, y + h / 2 - 6, EYE_W - 28, 14, 6, COL_SURPRISED);
-      tft.fillRoundRect(rx + 14, y + h / 2 - 6, EYE_W - 28, 14, 6, COL_SURPRISED);
-      tft.fillTriangle(lx + w - 58, y - 4, lx + w + 6, y - 4, lx + w + 6, y + 40, BG_COLOR);
-      tft.fillTriangle(rx - 6, y - 4, rx + 58, y - 4, rx - 6, y + 40, BG_COLOR);
-      break;
-    }
-    case MOOD_CURIOUS: {
-      int hL = (int)(BASE_H * 1.15 * openRatio);
-      int hR = (int)(BASE_H * 0.65 * openRatio);
-      tft.fillRoundRect(lx - 2, by - 8, EYE_W + 4, hL, 24, COL_CURIOUS);
-      tft.fillRoundRect(rx, by + 22, EYE_W, hR, 16, COL_CURIOUS);
-      break;
-    }
-    case MOOD_SURPRISED: {
-      int h = (int)(BASE_H * 1.22 * openRatio);
-      int y = by - 12;
-      tft.fillRoundRect(lx - 4, y, EYE_W + 8, h, 26, COL_SURPRISED);
-      tft.fillRoundRect(rx - 4, y, EYE_W + 8, h, 26, COL_SURPRISED);
-      if (openRatio > 0.7) {
-        tft.fillCircle(lx + EYE_W / 2, y + h / 2, 14, BG_COLOR);
-        tft.fillCircle(rx + EYE_W / 2, y + h / 2, 14, BG_COLOR);
-        tft.fillCircle(lx + EYE_W / 2 - 4, y + h / 2 - 4, 5, ST77XX_WHITE);
-        tft.fillCircle(rx + EYE_W / 2 - 4, y + h / 2 - 4, 5, ST77XX_WHITE);
+
+    // Sad outward brow slant
+    if (cur.outerBrow > 1.0f) {
+      int slant = (int)cur.outerBrow;
+      if (isLeft) {
+        cv.fillTriangle(x - 4, y - 2, x + slant + 14, y - 2, x - 4, y + slant, BG_COLOR);
+      } else {
+        cv.fillTriangle(x + ew - slant - 14, y - 2, x + ew + 4, y - 2, x + ew + 4, y + slant, BG_COLOR);
       }
-      break;
     }
-    case MOOD_SAD: {
-      int h = (int)(BASE_H * 0.75 * openRatio);
-      int y = by + 20;
-      tft.fillRoundRect(lx, y, EYE_W, h, 18, COL_SAD);
-      tft.fillRoundRect(rx, y, EYE_W, h, 18, COL_SAD);
-      tft.fillTriangle(lx - 4, y - 4, lx + 46, y - 4, lx - 4, y + 30, BG_COLOR);
-      tft.fillTriangle(rx + EYE_W - 46, y - 4, rx + EYE_W + 4, y - 4, rx + EYE_W + 4, y + 30, BG_COLOR);
-      break;
-    }
-    case MOOD_SLEEPY: {
-      int h = (int)(BASE_H * 0.42 * openRatio);
-      int y = by + 38;
-      tft.fillRoundRect(lx, y, EYE_W, h, 14, COL_SLEEPY);
-      tft.fillRoundRect(rx, y, EYE_W, h, 14, COL_SLEEPY);
-      break;
+
+    // Focus glints / pupils for Listening, Surprised, Furious
+    if (cur.pupilAlpha > 0.2f && cur.smileCut < 0.3f) {
+      if (currentMood == MOOD_SURPRISED) {
+        cv.fillCircle(cx, cy, 14, BG_COLOR);
+        cv.fillCircle(cx - 4, cy - 4, 5, ST77XX_WHITE);
+      } else if (currentMood == MOOD_FURIOUS) {
+        cv.fillRoundRect(x + 14, cy - 6, ew - 28, 12, 5, rgb565(255, 220, 0));
+      } else {
+        cv.fillCircle(cx - 10 + (int)(ox * 0.4f), y + 22, 6, ST77XX_WHITE);
+      }
     }
   }
 }
 
-void doBlink(VisorMood m) {
-  drawVisorMood(m, lookX, lookY, 0.42, 0);
-  delay(28);
-  drawVisorMood(m, lookX, lookY, 0.08, 0);
-  delay(60);
-  drawVisorMood(m, lookX, lookY, 0.52, 0);
-  delay(28);
-  drawVisorMood(m, lookX, lookY, 1.0, 0);
+void pushCanvasesToScreen() {
+  tft.drawRGBBitmap(LEFT_ZONE_X,  ZONE_Y, canvasL.getBuffer(), ZONE_W, ZONE_H);
+  tft.drawRGBBitmap(RIGHT_ZONE_X, ZONE_Y, canvasR.getBuffer(), ZONE_W, ZONE_H);
 }
 
 void setup() {
@@ -208,22 +212,26 @@ void setup() {
   }
   audioBaseline = sum / 32;
 
+  // Initialize hardware SPI on verified GPIO 1-5 at 20 MHz for seamless frame updates
+  SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
   tft.init(240, 320);
+  tft.setSPISpeed(20000000);
   tft.setRotation(1);
   tft.fillScreen(BG_COLOR);
 
   randomSeed(analogRead(AIPI_AUDIO_PIN));
   setOnboardLED(MOOD_IDLE);
-  drawVisorMood(MOOD_IDLE, 0, 0, 1.0, 0);
+  setTargetForMood(MOOD_IDLE, 0);
 
   nextBlinkTime  = millis() + 2400;
   nextGlanceTime = millis() + 1600;
-  nextDemoTime   = millis() + 6000;
+  nextDemoTime   = millis() + 5500;
 }
 
 void loop() {
   unsigned long now = millis();
 
+  // 1. Read Serial commands from AIPI Lite
   while (Serial.available()) {
     char cmd = toupper(Serial.read());
     bool matched = true;
@@ -246,6 +254,7 @@ void loop() {
     }
   }
 
+  // 2. Read Hardware Triggers & Audio Envelope
   bool listenHigh = (digitalRead(AIPI_LISTEN_PIN) == HIGH);
   bool angryHigh  = (digitalRead(AIPI_ANGRY_PIN)  == HIGH);
 
@@ -258,6 +267,7 @@ void loop() {
     lastSpeakTime = now;
   }
 
+  // 3. Determine Active Mood
   if (autoDemoMode) {
     if (now >= nextDemoTime) {
       currentMood = (VisorMood)((currentMood + 1) % 10);
@@ -277,55 +287,90 @@ void loop() {
 
   if (currentMood != lastMood) {
     setOnboardLED(currentMood);
-    lookX = 0;
-    lookY = 0;
-    doBlink(currentMood);
+    tgtLookX = 0;
+    tgtLookY = 0;
     lastMood = currentMood;
   }
 
-  if (now >= nextBlinkTime) {
-    doBlink(currentMood);
-    if (currentMood == MOOD_IDLE && random(0, 4) == 0) {
-      delay(130);
-      doBlink(currentMood);
+  // 4. Dynamic Live Pulse Calculation
+  float pulse = 0;
+  float shakeX = 0;
+  if (currentMood == MOOD_SPEAKING) {
+    float level = (audioDelta > 30) ? (float)audioDelta : (sin(now / 85.0f) * 180.0f + 180.0f);
+    pulse = constrain(level / 22.0f, 0.0f, 16.0f);
+  } else if (currentMood == MOOD_ANGRY) {
+    pulse = sin(now / 160.0f) * 7.0f;
+  } else if (currentMood == MOOD_FURIOUS) {
+    pulse = sin(now / 105.0f) * 9.0f;
+    shakeX = (float)random(-3, 4);
+  }
+  setTargetForMood(currentMood, pulse);
+
+  // 5. Non-Blocking Smooth Blink State Machine
+  if (!isBlinking && now >= nextBlinkTime) {
+    isBlinking = true;
+    blinkPhase = 1;
+  }
+  if (isBlinking) {
+    if (blinkPhase == 1) {
+      blinkOpen -= 0.32f;
+      if (blinkOpen <= 0.08f) { blinkOpen = 0.08f; blinkPhase = 2; }
+    } else if (blinkPhase == 2) {
+      blinkPhase = 3; // Hold closed 1 frame
+    } else if (blinkPhase == 3) {
+      blinkOpen += 0.28f;
+      if (blinkOpen >= 1.0f) {
+        blinkOpen = 1.0f;
+        isBlinking = false;
+        nextBlinkTime = (currentMood == MOOD_LISTENING || currentMood == MOOD_SURPRISED)
+                          ? now + random(3400, 6200)
+                          : now + random(2400, 5000);
+      }
     }
-    nextBlinkTime = (currentMood == MOOD_LISTENING || currentMood == MOOD_SURPRISED)
-                      ? now + random(3400, 6200)
-                      : now + random(2400, 5000);
   }
 
+  // 6. Passive Eye Glance Targets
   if (now >= nextGlanceTime) {
     if (currentMood == MOOD_LISTENING) {
-      int lx[] = {-7, -3, 0, 0, 3, 7};
-      int ly[] = {-4, 0, 0, 4};
-      lookX = lx[random(0, 6)];
-      lookY = ly[random(0, 4)];
-      drawVisorMood(MOOD_LISTENING, lookX, lookY, 1.0, 0);
+      float lx[] = {-7, -3, 0, 0, 3, 7};
+      float ly[] = {-4, 0, 0, 4};
+      tgtLookX = lx[random(0, 6)];
+      tgtLookY = ly[random(0, 4)];
       nextGlanceTime = now + random(900, 1800);
     } else if (currentMood == MOOD_IDLE || currentMood == MOOD_CURIOUS || currentMood == MOOD_SAD) {
-      int ix[] = {-14, -6, 0, 0, 6, 14};
-      int iy[] = {-8, 0, 0, 8};
-      lookX = ix[random(0, 6)];
-      lookY = iy[random(0, 4)];
-      drawVisorMood(currentMood, lookX, lookY, 1.0, 0);
+      float ix[] = {-14, -6, 0, 0, 6, 14};
+      float iy[] = {-8, 0, 0, 8};
+      tgtLookX = ix[random(0, 6)];
+      tgtLookY = iy[random(0, 4)];
       nextGlanceTime = now + random(1800, 3600);
+    } else {
+      tgtLookX = 0;
+      tgtLookY = 0;
     }
   }
 
-  if (currentMood == MOOD_SPEAKING) {
-    int level = (audioDelta > 30) ? audioDelta : (int)(sin(now / 90.0) * 180 + 180);
-    drawVisorMood(MOOD_SPEAKING, 0, 0, 1.0, level);
-    delay(45);
-  } else if (currentMood == MOOD_ANGRY) {
-    int pulse = (int)(sin(now / 180.0) * 6.0);
-    drawVisorMood(MOOD_ANGRY, 0, 0, 1.0, pulse);
-    delay(55);
-  } else if (currentMood == MOOD_FURIOUS) {
-    int pulse = (int)(sin(now / 110.0) * 8.0);
-    int shakeX = random(-3, 4);
-    drawVisorMood(MOOD_FURIOUS, shakeX, 0, 1.0, pulse);
-    delay(45);
-  } else {
-    delay(20);
-  }
+  // 7. Smoothly Interpolate Shape, Color & Gaze Toward Target
+  const float speed = 0.28f;
+  cur.wL         = lerpVal(cur.wL, tgt.wL, speed);
+  cur.hL         = lerpVal(cur.hL, tgt.hL, speed);
+  cur.wR         = lerpVal(cur.wR, tgt.wR, speed);
+  cur.hR         = lerpVal(cur.hR, tgt.hR, speed);
+  cur.rad        = lerpVal(cur.rad, tgt.rad, speed);
+  cur.innerBrow  = lerpVal(cur.innerBrow, tgt.innerBrow, speed);
+  cur.outerBrow  = lerpVal(cur.outerBrow, tgt.outerBrow, speed);
+  cur.smileCut   = lerpVal(cur.smileCut, tgt.smileCut, speed);
+  cur.pupilAlpha = lerpVal(cur.pupilAlpha, tgt.pupilAlpha, speed);
+  cur.r          = lerpVal(cur.r, tgt.r, speed);
+  cur.g          = lerpVal(cur.g, tgt.g, speed);
+  cur.b          = lerpVal(cur.b, tgt.b, speed);
+
+  curLookX = lerpVal(curLookX, tgtLookX, 0.25f);
+  curLookY = lerpVal(curLookY, tgtLookY, 0.25f);
+
+  // 8. Render Both Eyes in Off-Screen RAM & Push Seamlessly
+  renderEyeToCanvas(canvasL, true,  cur.wL, cur.hL, curLookX + shakeX, curLookY);
+  renderEyeToCanvas(canvasR, false, cur.wR, cur.hR, curLookX + shakeX, curLookY);
+  pushCanvasesToScreen();
+
+  delay(22); // ~40-45 FPS smooth animation cadence
 }
