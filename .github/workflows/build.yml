@@ -11,7 +11,7 @@ jobs:
           arduino-cli core install esp32:esp32
           arduino-cli lib install "TFT_eSPI"
           arduino-cli compile --fqbn esp32:esp32:esp32s3 \
-            --build-property "compiler.cpp.extra_flags=-DUSER_SETUP_LOADED=1 -DST7789_DRIVER=1 -DTFT_WIDTH=240 -DTFT_HEIGHT=320 -DTFT_MOSI=41 -DTFT_SCLK=42 -DTFT_CS=38 -DTFT_DC=39 -DTFT_RST=40 -DSPI_FREQUENCY=20000000" \
+            --build-property "compiler.cpp.extra_flags=-DUSER_SETUP_LOADED=1 -DST7789_DRIVER=1 -DTFT_WIDTH=240 -DTFT_HEIGHT=320 -DTFT_SCLK=1 -DTFT_MOSI=2 -DTFT_RST=3 -DTFT_DC=4 -DTFT_CS=5 -DSPI_FREQUENCY=20000000" \
             --export-binaries visor-eyes
       - uses: actions/upload-artifact@v4
         with:
