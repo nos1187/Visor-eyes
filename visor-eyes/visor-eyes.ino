@@ -1,6 +1,20 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <SPI.h>
+
+// ==========================================
+// 0. WIFI & NTFY STREAM SETTINGS
+// ==========================================
+const char* ssid     = "asktheboss";
+const char* password = "widecow994";
+const char* ntfy_url = "https://ntfy.sh";
+
+WiFiClientSecure ntfyClient;
+HTTPClient ntfyHttp;
+unsigned long lastStreamRetry = 0;
 
 // ==========================================
 // 1. VERIFIED DISPLAY PINS (GPIO 1 - 5)
@@ -200,6 +214,46 @@ void pushCanvasesToScreen() {
   tft.drawRGBBitmap(RIGHT_ZONE_X, ZONE_Y, canvasR.getBuffer(), ZONE_W, ZONE_H);
 }
 
+// ==========================================
+// 4. UNIFIED COMMAND & CLOUD STREAM HANDLERS
+// ==========================================
+void applyVisorCommand(char rawCmd, unsigned long now) {
+  char cmd = toupper(rawCmd);
+  bool matched = true;
+  switch (cmd) {
+    case 'I': serialMood = MOOD_IDLE;      autoDemoMode = false; break;
+    case 'L': serialMood = MOOD_LISTENING; autoDemoMode = false; break;
+    case 'S': serialMood = MOOD_SPEAKING;  autoDemoMode = false; lastSpeakTime = now; break;
+    case 'H': serialMood = MOOD_HAPPY;     autoDemoMode = false; break;
+    case 'A': serialMood = MOOD_ANGRY;     autoDemoMode = false; break;
+    case 'F': serialMood = MOOD_FURIOUS;   autoDemoMode = false; break;
+    case 'C': serialMood = MOOD_CURIOUS;   autoDemoMode = false; break;
+    case 'O': serialMood = MOOD_SURPRISED; autoDemoMode = false; break;
+    case 'D': serialMood = MOOD_SAD;       autoDemoMode = false; break;
+    case 'Z': serialMood = MOOD_SLEEPY;    autoDemoMode = false; break;
+    case 'M': autoDemoMode = !autoDemoMode; break;
+    default:  matched = false; break;
+  }
+  if (matched && !autoDemoMode) {
+    serialOverrideUntil = now + 15000;
+    Serial.printf("Visor Mode Triggered -> %c\n", cmd);
+  }
+}
+
+void connectNtfyStream() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  ntfyClient.setInsecure();
+  ntfyHttp.begin(ntfyClient, ntfy_url);
+  ntfyHttp.setTimeout(65000);
+  int code = ntfyHttp.GET();
+  if (code == HTTP_CODE_OK) {
+    Serial.println("Connected to ntfy.sh visor stream!");
+  } else {
+    Serial.printf("ntfy stream connect failed: %d\n", code);
+    ntfyHttp.end();
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(AIPI_LISTEN_PIN, INPUT_PULLDOWN);
@@ -223,154 +277,14 @@ void setup() {
   setOnboardLED(MOOD_IDLE);
   setTargetForMood(MOOD_IDLE, 0);
 
-  nextBlinkTime  = millis() + 2400;
-  nextGlanceTime = millis() + 1600;
-  nextDemoTime   = millis() + 5500;
-}
-
-void loop() {
-  unsigned long now = millis();
-
-  // 1. Read Serial commands from AIPI Lite
-  while (Serial.available()) {
-    char cmd = toupper(Serial.read());
-    bool matched = true;
-    switch (cmd) {
-      case 'I': serialMood = MOOD_IDLE;      autoDemoMode = false; break;
-      case 'L': serialMood = MOOD_LISTENING; autoDemoMode = false; break;
-      case 'S': serialMood = MOOD_SPEAKING;  autoDemoMode = false; lastSpeakTime = now; break;
-      case 'H': serialMood = MOOD_HAPPY;     autoDemoMode = false; break;
-      case 'A': serialMood = MOOD_ANGRY;     autoDemoMode = false; break;
-      case 'F': serialMood = MOOD_FURIOUS;   autoDemoMode = false; break;
-      case 'C': serialMood = MOOD_CURIOUS;   autoDemoMode = false; break;
-      case 'O': serialMood = MOOD_SURPRISED; autoDemoMode = false; break;
-      case 'D': serialMood = MOOD_SAD;       autoDemoMode = false; break;
-      case 'Z': serialMood = MOOD_SLEEPY;    autoDemoMode = false; break;
-      case 'M': autoDemoMode = !autoDemoMode; break;
-      default:  matched = false; break;
-    }
-    if (matched && !autoDemoMode) {
-      serialOverrideUntil = now + 15000;
-    }
+  // Connect to Wi-Fi and open live ntfy.sh stream from AIPI Lite
+  WiFi.begin(ssid, password);
+  unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 10000) {
+    delay(250);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi connected!");
+    connectNtfyStream();
   }
 
-  // 2. Read Hardware Triggers & Audio Envelope
-  bool listenHigh = (digitalRead(AIPI_LISTEN_PIN) == HIGH);
-  bool angryHigh  = (digitalRead(AIPI_ANGRY_PIN)  == HIGH);
-
-  int rawAudio = analogRead(AIPI_AUDIO_PIN);
-  int audioDelta = abs(rawAudio - audioBaseline);
-  if (audioDelta < 60) {
-    audioBaseline = (audioBaseline * 15 + rawAudio) / 16;
-  }
-  if (audioDelta > AUDIO_SPEAK_THRESHOLD) {
-    lastSpeakTime = now;
-  }
-
-  // 3. Determine Active Mood
-  if (autoDemoMode) {
-    if (now >= nextDemoTime) {
-      currentMood = (VisorMood)((currentMood + 1) % 10);
-      nextDemoTime = now + 5000;
-    }
-  } else if (now < serialOverrideUntil) {
-    currentMood = serialMood;
-  } else if (angryHigh) {
-    currentMood = MOOD_ANGRY;
-  } else if (now - lastSpeakTime < 350 && lastSpeakTime != 0) {
-    currentMood = MOOD_SPEAKING;
-  } else if (listenHigh) {
-    currentMood = MOOD_LISTENING;
-  } else {
-    currentMood = MOOD_IDLE;
-  }
-
-  if (currentMood != lastMood) {
-    setOnboardLED(currentMood);
-    tgtLookX = 0;
-    tgtLookY = 0;
-    lastMood = currentMood;
-  }
-
-  // 4. Dynamic Live Pulse Calculation
-  float pulse = 0;
-  float shakeX = 0;
-  if (currentMood == MOOD_SPEAKING) {
-    float level = (audioDelta > 30) ? (float)audioDelta : (sin(now / 85.0f) * 180.0f + 180.0f);
-    pulse = constrain(level / 22.0f, 0.0f, 16.0f);
-  } else if (currentMood == MOOD_ANGRY) {
-    pulse = sin(now / 160.0f) * 7.0f;
-  } else if (currentMood == MOOD_FURIOUS) {
-    pulse = sin(now / 105.0f) * 9.0f;
-    shakeX = (float)random(-3, 4);
-  }
-  setTargetForMood(currentMood, pulse);
-
-  // 5. Non-Blocking Smooth Blink State Machine
-  if (!isBlinking && now >= nextBlinkTime) {
-    isBlinking = true;
-    blinkPhase = 1;
-  }
-  if (isBlinking) {
-    if (blinkPhase == 1) {
-      blinkOpen -= 0.32f;
-      if (blinkOpen <= 0.08f) { blinkOpen = 0.08f; blinkPhase = 2; }
-    } else if (blinkPhase == 2) {
-      blinkPhase = 3; // Hold closed 1 frame
-    } else if (blinkPhase == 3) {
-      blinkOpen += 0.28f;
-      if (blinkOpen >= 1.0f) {
-        blinkOpen = 1.0f;
-        isBlinking = false;
-        nextBlinkTime = (currentMood == MOOD_LISTENING || currentMood == MOOD_SURPRISED)
-                          ? now + random(3400, 6200)
-                          : now + random(2400, 5000);
-      }
-    }
-  }
-
-  // 6. Passive Eye Glance Targets
-  if (now >= nextGlanceTime) {
-    if (currentMood == MOOD_LISTENING) {
-      float lx[] = {-7, -3, 0, 0, 3, 7};
-      float ly[] = {-4, 0, 0, 4};
-      tgtLookX = lx[random(0, 6)];
-      tgtLookY = ly[random(0, 4)];
-      nextGlanceTime = now + random(900, 1800);
-    } else if (currentMood == MOOD_IDLE || currentMood == MOOD_CURIOUS || currentMood == MOOD_SAD) {
-      float ix[] = {-14, -6, 0, 0, 6, 14};
-      float iy[] = {-8, 0, 0, 8};
-      tgtLookX = ix[random(0, 6)];
-      tgtLookY = iy[random(0, 4)];
-      nextGlanceTime = now + random(1800, 3600);
-    } else {
-      tgtLookX = 0;
-      tgtLookY = 0;
-    }
-  }
-
-  // 7. Smoothly Interpolate Shape, Color & Gaze Toward Target
-  const float speed = 0.28f;
-  cur.wL         = lerpVal(cur.wL, tgt.wL, speed);
-  cur.hL         = lerpVal(cur.hL, tgt.hL, speed);
-  cur.wR         = lerpVal(cur.wR, tgt.wR, speed);
-  cur.hR         = lerpVal(cur.hR, tgt.hR, speed);
-  cur.rad        = lerpVal(cur.rad, tgt.rad, speed);
-  cur.innerBrow  = lerpVal(cur.innerBrow, tgt.innerBrow, speed);
-  cur.outerBrow  = lerpVal(cur.outerBrow, tgt.outerBrow, speed);
-  cur.smileCut   = lerpVal(cur.smileCut, tgt.smileCut, speed);
-  cur.pupilAlpha = lerpVal(cur.pupilAlpha, tgt.pupilAlpha, speed);
-  cur.r          = lerpVal(cur.r, tgt.r, speed);
-  cur.g          = lerpVal(cur.g, tgt.g, speed);
-  cur.b          = lerpVal(cur.b, tgt.b, speed);
-
-  curLookX = lerpVal(curLookX, tgtLookX, 0.25f);
-  curLookY = lerpVal(curLookY, tgtLookY, 0.25f);
-
-  // 8. Render Both Eyes in Off-Screen RAM & Push Seamlessly
-  renderEyeToCanvas(canvasL, true,  cur.wL, cur.hL, curLookX + shakeX, curLookY);
-  renderEyeToCanvas(canvasR, false, cur.wR, cur.hR, curLookX + shakeX, curLookY);
-  pushCanvasesToScreen();
-
-  delay(22); // ~40-45 FPS smooth animation cadence
-}
